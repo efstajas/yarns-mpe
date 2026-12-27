@@ -59,7 +59,12 @@ const char* const sequencer_arp_direction_values[] = {
 };
 
 const char* const voicing_aux_cv_values[] = {
-  "VELOCITY", "MODULATION", "AT", "BREATH", "PEDAL", "BEND", "VIBRATO LFO", "LFO"
+  "VELOCITY", "MODULATION", "AT", "BREATH", "PEDAL", "BEND", "VIBRATO LFO", "LFO",
+  "SLIDE"
+};
+
+const char* const mpe_hold_values[] = {
+  "SLIDE", "NONE", "AT", "BOTH"
 };
 
 const char* const legato_mode_values[] = {
@@ -274,7 +279,7 @@ const Setting Settings::settings_[] = {
   {
     "BR", "BEND RANGE",
     SETTING_DOMAIN_PART, { PART_VOICING_PITCH_BEND_RANGE, 0 },
-    SETTING_UNIT_UINT8, 0, 24, NULL,
+    SETTING_UNIT_UINT8, 0, 48, NULL,
     21, 12,
   },
   {
@@ -335,19 +340,19 @@ const Setting Settings::settings_[] = {
   {
     "CV", "CV OUT",
     SETTING_DOMAIN_PART, { PART_VOICING_AUX_CV, 0 },
-    SETTING_UNIT_ENUMERATION, 0, 7, voicing_aux_cv_values,
+    SETTING_UNIT_ENUMERATION, 0, 8, voicing_aux_cv_values,
     31, 22,
   },
   {
     "3>", "CV OUT 3",
     SETTING_DOMAIN_PART, { PART_VOICING_AUX_CV, 0 },
-    SETTING_UNIT_ENUMERATION, 0, 7, voicing_aux_cv_values,
+    SETTING_UNIT_ENUMERATION, 0, 8, voicing_aux_cv_values,
     31, 22,
   },
   {
     "4>", "CV OUT 4",
     SETTING_DOMAIN_PART, { PART_VOICING_AUX_CV_2, 0 },
-    SETTING_UNIT_ENUMERATION, 0, 7, voicing_aux_cv_values,
+    SETTING_UNIT_ENUMERATION, 0, 8, voicing_aux_cv_values,
     72, 0,
   },
   {
@@ -437,6 +442,24 @@ const Setting Settings::settings_[] = {
     SETTING_UNIT_ENUMERATION, 0, 13,
     tuning_factor_values,
     0, 0,
+  },
+  {
+    "MP", "MPE",
+    SETTING_DOMAIN_PART, { PART_VOICING_MPE, 0 },
+    SETTING_UNIT_ENUMERATION, 0, 1, boolean_values,
+    0, 0,
+  },
+  {
+    "MB", "MASTER BEND RANGE",
+    SETTING_DOMAIN_PART, { PART_VOICING_MPE_MASTER_BEND_RANGE, 0 },
+    SETTING_UNIT_UINT8, 0, 24, NULL,
+    0, 0,
+  },
+  {
+    "HR", "HOLD ON RELEASE",
+    SETTING_DOMAIN_PART, { PART_VOICING_MPE_HOLD, 0 },
+    SETTING_UNIT_ENUMERATION, 0, MPE_HOLD_LAST - 1, mpe_hold_values,
+    0, 0,
   }
 };
 
@@ -450,11 +473,14 @@ const SettingIndex mono_menu[] = {
   SETTING_CLOCK_NUDGE_FIRST_TICK,
   SETTING_CLOCK_MANUAL_START,
   SETTING_MIDI_CHANNEL,
+  SETTING_VOICING_MPE,
   SETTING_MIDI_OUT_MODE,
   SETTING_VOICING_ALLOCATION_PRIORITY,
   SETTING_VOICING_LEGATO_MODE,
   SETTING_VOICING_PORTAMENTO,
   SETTING_VOICING_PITCH_BEND_RANGE,
+  SETTING_VOICING_MPE_MASTER_BEND_RANGE,
+  SETTING_VOICING_MPE_HOLD,
   SETTING_VOICING_VIBRATO_RANGE,
   SETTING_VOICING_MODULATION_RATE,
   SETTING_VOICING_TRIGGER_DURATION,

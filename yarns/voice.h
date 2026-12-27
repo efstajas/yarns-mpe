@@ -99,6 +99,8 @@ class Oscillator {
   DISALLOW_COPY_AND_ASSIGN(Oscillator);
 };
 
+const uint8_t kCCSlide = 74;
+
 class Voice {
  public:
   Voice() { }
@@ -110,13 +112,39 @@ class Voice {
   void Calibrate(uint16_t* calibrated_dac_code);
   void Refresh();
   void NoteOn(int16_t note, uint8_t velocity, uint8_t portamento, bool trigger);
+  // Starts a note along with the expression of the MPE channel it belongs to.
+  void NoteOnWithExpression(
+      int16_t note,
+      uint8_t velocity,
+      uint8_t portamento,
+      bool trigger,
+      uint16_t pitch_bend,
+      uint8_t pressure,
+      uint8_t slide);
   void NoteOff();
   void ControlChange(uint8_t controller, uint8_t value);
   void PitchBend(uint16_t pitch_bend) {
     mod_pitch_bend_ = pitch_bend;
   }
   void Aftertouch(uint8_t velocity) {
-    mod_aux_[2] = velocity << 9;
+    pressure_ = velocity << 9;
+    if (!smooth_expression_) {
+      mod_aux_[2] = pressure_;
+    }
+  }
+  void Slide(uint8_t value) {
+    slide_ = value << 9;
+    if (!smooth_expression_) {
+      mod_aux_[8] = slide_;
+    }
+  }
+  // Smooth the 7-bit steps of pressure and slide.
+  inline void set_smooth_expression(bool smooth_expression) {
+    smooth_expression_ = smooth_expression;
+  }
+  // Pitch offset applied on top of the note's own pitch-bend, 128 = 1 semitone.
+  inline void set_master_bend(int16_t master_bend) {
+    master_bend_ = master_bend;
   }
 
   inline void set_modulation_rate(uint8_t modulation_rate) {
@@ -224,6 +252,10 @@ class Voice {
   
  private:
   uint16_t NoteToDacCode(int32_t note) const;
+  void SnapExpression();
+  inline int32_t pitch_bend_offset() const {
+    return static_cast<int32_t>(mod_pitch_bend_ - 8192) * pitch_bend_range_ >> 6;
+  }
   void FillAudioBuffer();
 
   int32_t note_source_;
@@ -237,9 +269,20 @@ class Voice {
   uint16_t note_dac_code_;
   uint16_t calibrated_dac_code_[kNumOctaves];
   
+  // Set while the note and its expression are being changed together, so that
+  // Refresh(), called from an interrupt, never sees one without the other.
+  volatile bool updating_;
+  
   int16_t mod_pitch_bend_;
+  int16_t master_bend_;
   uint8_t mod_wheel_;
-  uint16_t mod_aux_[8];
+  uint16_t mod_aux_[9];
+  
+  bool smooth_expression_;
+  uint16_t pressure_;
+  uint16_t slide_;
+  int32_t smoothed_pressure_;  // 16.8 fixed point.
+  int32_t smoothed_slide_;
   uint8_t mod_velocity_;
   
   uint8_t pitch_bend_range_;

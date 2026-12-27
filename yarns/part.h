@@ -117,7 +117,10 @@ struct VoicingSettings {
   uint8_t audio_mode;
   uint8_t aux_cv_2;
   uint8_t tuning_factor;
-  uint8_t padding[14];
+  uint8_t mpe;
+  uint8_t mpe_master_bend_range;
+  uint8_t mpe_hold;
+  uint8_t padding[11];
 };
 
 
@@ -147,6 +150,9 @@ enum PartSetting {
   PART_VOICING_AUDIO_MODE,
   PART_VOICING_AUX_CV_2,
   PART_VOICING_TUNING_FACTOR,
+  PART_VOICING_MPE,
+  PART_VOICING_MPE_MASTER_BEND_RANGE,
+  PART_VOICING_MPE_HOLD,
   PART_VOICING_LAST = PART_VOICING_ALLOCATION_MODE + sizeof(VoicingSettings) - 1,
   PART_SEQUENCER_CLOCK_DIVISION,
   PART_SEQUENCER_GATE_LENGTH,
@@ -211,6 +217,26 @@ struct SequencerSettings {
   }
 };
 
+// Expression held, along with the pitch, when a finger is lifted.
+enum MpeHold {
+  MPE_HOLD_SLIDE,
+  MPE_HOLD_NONE,
+  MPE_HOLD_PRESSURE,
+  MPE_HOLD_BOTH,
+  MPE_HOLD_LAST
+};
+
+// Latest expression received on a MIDI channel, in MPE mode.
+struct MpeChannel {
+  uint16_t pitch_bend;
+  uint8_t pressure;
+  uint8_t slide;
+  uint8_t rpn_msb;
+  uint8_t rpn_lsb;
+};
+
+const uint8_t kMpeMasterChannel = 0;
+
 class Part {
  public:
   Part() { }
@@ -274,7 +300,23 @@ class Part {
     if (!(transposable_ || seq_recording_)) {
       return false;
     }
-    return midi_.channel == 0x10 || midi_.channel == channel;
+    return mpe() || midi_.channel == 0x10 || midi_.channel == channel;
+  }
+  
+  // MPE lower zone: master on channel 1, one note per channel on 2 to 16.
+  // Only available when the part owns the module's only voice.
+  inline bool mpe() const {
+    return voicing_.mpe && mpe_allowed_ && \
+        voicing_.allocation_mode == VOICE_ALLOCATION_MODE_MONO;
+  }
+  
+  // In MPE mode, note channels only carry expression.
+  inline bool accepts_setting_cc(uint8_t channel) const {
+    return !mpe() || channel == kMpeMasterChannel;
+  }
+  
+  inline void set_mpe_allowed(bool mpe_allowed) {
+    mpe_allowed_ = mpe_allowed;
   }
   
   inline bool accepts(uint8_t channel, uint8_t note) const {
@@ -367,6 +409,28 @@ class Part {
   void InternalNoteOn(uint8_t note, uint8_t velocity);
   void InternalNoteOff(uint8_t note);
   
+  inline bool playing_generated_notes() const {
+    return (seq_.num_steps && seq_running_) || seq_.arp_range;
+  }
+  void ResetMpe();
+  bool MpeControlChange(uint8_t channel, uint8_t controller, uint8_t value);
+  void MpeDataEntry(uint8_t channel, uint8_t value);
+  inline bool mpe_holds_slide() const {
+    return voicing_.mpe_hold == MPE_HOLD_SLIDE || \
+        voicing_.mpe_hold == MPE_HOLD_BOTH;
+  }
+  inline bool mpe_holds_pressure() const {
+    return voicing_.mpe_hold == MPE_HOLD_PRESSURE || \
+        voicing_.mpe_hold == MPE_HOLD_BOTH;
+  }
+  void TouchMpeMasterBend();
+  uint8_t MpeChannelForNote(uint8_t note) const;
+  void MonoNoteOn(
+      uint8_t note,
+      uint8_t velocity,
+      uint8_t portamento,
+      bool trigger);
+  
   void ReleaseLatchedNotes();
   void DispatchSortedNotes(bool unison);
   void KillAllInstancesOfNote(uint8_t note);
@@ -412,6 +476,15 @@ class Part {
   
   bool has_siblings_;
   bool transposable_;
+  
+  bool mpe_allowed_;
+  bool mpe_tracking_;  // False once the finger playing the voice is lifted.
+  uint8_t mpe_active_note_;
+  uint8_t mpe_active_channel_;
+  uint8_t mpe_last_channel_;
+  uint16_t mpe_master_bend_;
+  MpeChannel mpe_channel_[16];
+  uint8_t mpe_note_channel_[128];
   
   DISALLOW_COPY_AND_ASSIGN(Part);
 };

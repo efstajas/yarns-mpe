@@ -40,6 +40,16 @@
 
 namespace yarns {
 
+const uint8_t kCCDataEntryMsb = 6;
+const uint8_t kCCDataEntryLsb = 38;
+const uint8_t kCCNrpnLsb = 98;
+const uint8_t kCCNrpnMsb = 99;
+const uint8_t kCCRpnLsb = 100;
+const uint8_t kCCRpnMsb = 101;
+const uint8_t kRpnPitchBendRange = 0;
+const uint8_t kRpnMpeConfiguration = 6;
+const uint8_t kRpnNull = 127;
+
 const uint8_t clock_divisions[] = {
   96, 48, 32, 24, 16, 12, 8, 6, 4, 3, 2, 1
 };
@@ -64,6 +74,9 @@ void Part::Init() {
   seq_running_ = false;
   release_latched_keys_on_next_note_on_ = false;
   transposable_ = true;
+  mpe_allowed_ = false;
+  std::fill(&mpe_note_channel_[0], &mpe_note_channel_[128], 0);
+  ResetMpe();
 }
   
 void Part::AllocateVoices(Voice* voice, uint8_t num_voices, bool polychain) {
@@ -94,6 +107,7 @@ bool Part::NoteOn(uint8_t channel, uint8_t note, uint8_t velocity) {
     ignore_note_off_messages_ = still_latched;
   }
   pressed_keys_.NoteOn(note, velocity);
+  mpe_note_channel_[note & 0x7f] = mpe_last_channel_ = channel & 0x0f;
   
   if ((!(seq_.num_steps && seq_running_) && !seq_.arp_range)
       || sent_from_step_editor) {
@@ -108,6 +122,18 @@ bool Part::NoteOn(uint8_t channel, uint8_t note, uint8_t velocity) {
 
 bool Part::NoteOff(uint8_t channel, uint8_t note) {
   bool sent_from_step_editor = channel & 0x80;
+
+  if (mpe()) {
+    if (mpe_note_channel_[note & 0x7f] != (channel & 0x0f)) {
+      // The same note has been played again by another finger, which owns it.
+      return midi_.out_mode == MIDI_OUT_MODE_THRU && !polychained_;
+    }
+    if (!playing_generated_notes() && note == mpe_active_note_) {
+      // Hold the pitch: the controller will now reset its pitch-bend. This
+      // also applies when the note is sustained by the pedal.
+      mpe_tracking_ = false;
+    }
+  }
 
   if (ignore_note_off_messages_) {
     for (uint8_t i = 1; i <= pressed_keys_.max_size(); ++i) {
@@ -129,7 +155,12 @@ bool Part::NoteOff(uint8_t channel, uint8_t note) {
 }
 
 bool Part::ControlChange(uint8_t channel, uint8_t controller, uint8_t value) {
+  if (mpe() && MpeControlChange(channel, controller, value)) {
+    return midi_.out_mode != MIDI_OUT_MODE_OFF;
+  }
+  
   switch (controller) {
+    case kCCSlide:
     case kCCModulationWheelMsb:
     case kCCBreathController:
     case kCCFootPedalMsb:
@@ -194,7 +225,82 @@ bool Part::ControlChange(uint8_t channel, uint8_t controller, uint8_t value) {
   return midi_.out_mode != MIDI_OUT_MODE_OFF;
 }
 
+// Returns true when the message must not be processed any further.
+bool Part::MpeControlChange(
+    uint8_t channel,
+    uint8_t controller,
+    uint8_t value) {
+  MpeChannel* state = &mpe_channel_[channel];
+  switch (controller) {
+    case kCCSlide:
+      state->slide = value;
+      if (channel == mpe_active_channel_ &&
+          (mpe_tracking_ || !mpe_holds_slide())) {
+        voice_[0]->Slide(value);
+      }
+      return true;
+    
+    case kCCRpnMsb:
+      state->rpn_msb = value;
+      return true;
+      
+    case kCCRpnLsb:
+      state->rpn_lsb = value;
+      return true;
+      
+    case kCCNrpnMsb:
+    case kCCNrpnLsb:
+      // The data entry messages that follow are not for a RPN.
+      state->rpn_msb = state->rpn_lsb = kRpnNull;
+      return true;
+      
+    case kCCDataEntryMsb:
+      MpeDataEntry(channel, value);
+      return true;
+      
+    case kCCDataEntryLsb:
+      return true;
+  }
+  return channel != kMpeMasterChannel || \
+      (controller >= kCCOmniModeOff && controller <= kCCPolyModeOn);
+}
+
+void Part::MpeDataEntry(uint8_t channel, uint8_t value) {
+  const MpeChannel& state = mpe_channel_[channel];
+  if (state.rpn_msb != 0) {
+    return;
+  }
+  if (state.rpn_lsb == kRpnPitchBendRange) {
+    // The range received on any note channel applies to all of them.
+    if (channel == kMpeMasterChannel) {
+      Set(PART_VOICING_MPE_MASTER_BEND_RANGE, std::min(value, uint8_t(24)));
+    } else {
+      Set(PART_VOICING_PITCH_BEND_RANGE, std::min(value, uint8_t(48)));
+    }
+  } else if (state.rpn_lsb == kRpnMpeConfiguration &&
+             channel == kMpeMasterChannel && value) {
+    // The controller declares its zone: start from the ranges mandated by the
+    // MPE specification. It can then send different ones.
+    TouchVoiceAllocation();
+    Set(PART_VOICING_PITCH_BEND_RANGE, 48);
+    Set(PART_VOICING_MPE_MASTER_BEND_RANGE, 2);
+  }
+}
+
 bool Part::PitchBend(uint8_t channel, uint16_t pitch_bend) {
+  if (mpe()) {
+    if (channel == kMpeMasterChannel) {
+      mpe_master_bend_ = pitch_bend;
+      TouchMpeMasterBend();
+      return midi_.out_mode != MIDI_OUT_MODE_OFF;
+    }
+    mpe_channel_[channel].pitch_bend = pitch_bend;
+    if (!mpe_tracking_ || channel != mpe_active_channel_) {
+      // Will be used by the next note played on this channel.
+      return midi_.out_mode != MIDI_OUT_MODE_OFF;
+    }
+  }
+  
   for (uint8_t i = 0; i < num_voices_; ++i) {
     voice_[i]->PitchBend(pitch_bend);
   }
@@ -224,6 +330,14 @@ bool Part::Aftertouch(uint8_t channel, uint8_t note, uint8_t velocity) {
 }
 
 bool Part::Aftertouch(uint8_t channel, uint8_t velocity) {
+  if (mpe()) {
+    mpe_channel_[channel].pressure = velocity;
+    if (channel != mpe_active_channel_ ||
+        (!mpe_tracking_ && mpe_holds_pressure())) {
+      return midi_.out_mode != MIDI_OUT_MODE_OFF;
+    }
+  }
+  
   for (uint8_t i = 0; i < num_voices_; ++i) {
     voice_[i]->Aftertouch(velocity);
   }
@@ -236,6 +350,7 @@ void Part::Reset() {
     voice_[i]->NoteOff();
     voice_[i]->ResetAllControllers();
   }
+  ResetMpe();
 }
 
 void Part::Clock() {
@@ -450,9 +565,66 @@ void Part::ResetAllControllers() {
   for (uint8_t i = 0; i < num_voices_; ++i) {
     voice_[i]->ResetAllControllers();
   }
+  ResetMpe();
+}
+
+void Part::ResetMpe() {
+  for (uint8_t i = 0; i < 16; ++i) {
+    mpe_channel_[i].pitch_bend = 8192;
+    mpe_channel_[i].pressure = 0;
+    mpe_channel_[i].slide = 64;
+    mpe_channel_[i].rpn_msb = mpe_channel_[i].rpn_lsb = kRpnNull;
+  }
+  mpe_tracking_ = false;
+  mpe_active_note_ = VOICE_ALLOCATION_NOT_FOUND;
+  mpe_active_channel_ = kMpeMasterChannel;
+  mpe_last_channel_ = kMpeMasterChannel;
+  mpe_master_bend_ = 8192;
+}
+
+void Part::TouchMpeMasterBend() {
+  int32_t bend = static_cast<int32_t>(mpe_master_bend_) - 8192;
+  bend = mpe() ? bend * voicing_.mpe_master_bend_range >> 6 : 0;
+  for (uint8_t i = 0; i < num_voices_; ++i) {
+    voice_[i]->set_master_bend(bend);
+  }
+}
+
+uint8_t Part::MpeChannelForNote(uint8_t note) const {
+  // Arpeggiated and sequenced notes follow the last played finger.
+  return playing_generated_notes()
+      ? mpe_last_channel_
+      : mpe_note_channel_[note & 0x7f];
+}
+
+void Part::MonoNoteOn(
+    uint8_t note,
+    uint8_t velocity,
+    uint8_t portamento,
+    bool trigger) {
+  if (mpe()) {
+    uint8_t channel = MpeChannelForNote(note);
+    const MpeChannel& expression = mpe_channel_[channel];
+    voice_[0]->NoteOnWithExpression(
+        Tune(note),
+        velocity,
+        portamento,
+        trigger,
+        expression.pitch_bend,
+        expression.pressure,
+        expression.slide);
+    mpe_active_note_ = note;
+    mpe_active_channel_ = channel;
+    mpe_tracking_ = true;
+  } else {
+    for (uint8_t i = 0; i < num_voices_; ++i) {
+      voice_[i]->NoteOn(Tune(note), velocity, portamento, trigger);
+    }
+  }
 }
 
 void Part::AllNotesOff() {
+  mpe_tracking_ = false;
   poly_allocator_.ClearNotes();
   mono_allocator_.Clear();
   pressed_keys_.Clear();
@@ -468,6 +640,28 @@ void Part::AllNotesOff() {
 }
 
 void Part::ReleaseLatchedNotes() {
+  if (mpe()) {
+    // Release the note being heard last. Otherwise, the voice would jump to
+    // another latched note right before its gate closes.
+    uint8_t active_note = mpe_active_note_;
+    bool release_active_note = false;
+    for (uint8_t i = 1; i <= pressed_keys_.max_size(); ++i) {
+      const NoteEntry& e = pressed_keys_.note(i);
+      if (e.note != NOTE_STACK_FREE_SLOT && (e.velocity & 0x80)) {
+        if (e.note == active_note) {
+          release_active_note = true;
+        } else {
+          uint8_t note = e.note;
+          NoteOff(mpe_note_channel_[note & 0x7f], note);
+        }
+      }
+    }
+    if (release_active_note) {
+      NoteOff(mpe_note_channel_[active_note & 0x7f], active_note);
+    }
+    return;
+  }
+  
   for (uint8_t i = 1; i <= pressed_keys_.max_size(); ++i) {
     NoteEntry* e = pressed_keys_.mutable_note(i);
     if (e->velocity & 0x80) {
@@ -515,15 +709,16 @@ void Part::InternalNoteOn(uint8_t note, uint8_t velocity) {
         static_cast<NoteStackFlags>(voicing_.allocation_priority));
     // Check if the note that has been played should be triggered according
     // to selected voice priority rules.
-    if (before.note != after.note) {
+    // In MPE mode, a note can also be taken over by another finger.
+    bool new_finger = mpe() && !playing_generated_notes() && \
+        after.note == note && MpeChannelForNote(note) != mpe_active_channel_;
+    if (before.note != after.note || new_finger) {
       bool legato = mono_allocator_.size() > 1;
-      for (uint8_t i = 0; i < num_voices_; ++i) {
-        voice_[i]->NoteOn(
-            Tune(after.note),
-            after.velocity,
-            (voicing_.legato_mode == 1) && !legato ? 0 : voicing_.portamento,
-            (voicing_.legato_mode == 0) || !legato);
-      }
+      MonoNoteOn(
+          after.note,
+          after.velocity,
+          (voicing_.legato_mode == 1) && !legato ? 0 : voicing_.portamento,
+          (voicing_.legato_mode == 0) || !legato);
     }
   } else if (voicing_.allocation_mode == VOICE_ALLOCATION_MODE_POLY_SORTED ||
              voicing_.allocation_mode == VOICE_ALLOCATION_MODE_POLY_UNISON_1 ||
@@ -607,19 +802,18 @@ void Part::InternalNoteOff(uint8_t note) {
         static_cast<NoteStackFlags>(voicing_.allocation_priority));
     if (mono_allocator_.size() == 0) {
       // No key is pressed, we just close the gate.
+      mpe_tracking_ = false;
       for (uint8_t i = 0; i < num_voices_; ++i) {
         voice_[i]->NoteOff();
       }
     } else if (before.note != after.note) {
       // Removing the note gives priority to another note that is still being
       // pressed. Slide to this note (or retrigger is legato mode is off).
-      for (uint8_t i = 0; i < num_voices_; ++i) {
-        voice_[i]->NoteOn(
-            Tune(after.note),
-            after.velocity,
-            voicing_.portamento,
-            voicing_.legato_mode == 0);
-      }
+      MonoNoteOn(
+          after.note,
+          after.velocity,
+          voicing_.portamento,
+          voicing_.legato_mode == 0);
     }
   } else if (voicing_.allocation_mode == VOICE_ALLOCATION_MODE_POLY_SORTED ||
              voicing_.allocation_mode == VOICE_ALLOCATION_MODE_POLY_UNISON_1 ||
@@ -650,8 +844,11 @@ void Part::TouchVoiceAllocation() {
 }
 
 void Part::TouchVoices() {
-  CONSTRAIN(voicing_.aux_cv, 0, 7);
-  CONSTRAIN(voicing_.aux_cv_2, 0, 7);
+  CONSTRAIN(voicing_.aux_cv, 0, 8);
+  CONSTRAIN(voicing_.aux_cv_2, 0, 8);
+  CONSTRAIN(voicing_.mpe, 0, 1);
+  CONSTRAIN(voicing_.mpe_master_bend_range, 0, 24);
+  CONSTRAIN(voicing_.mpe_hold, 0, MPE_HOLD_LAST - 1);
   for (uint8_t i = 0; i < num_voices_; ++i) {
     voice_[i]->set_pitch_bend_range(voicing_.pitch_bend_range);
     voice_[i]->set_modulation_rate(voicing_.modulation_rate);
@@ -663,7 +860,9 @@ void Part::TouchVoices() {
     voice_[i]->set_aux_cv_2(voicing_.aux_cv_2);
     voice_[i]->set_audio_mode(voicing_.audio_mode);
     voice_[i]->set_tuning(voicing_.tuning_transpose, voicing_.tuning_fine);
+    voice_[i]->set_smooth_expression(mpe());
   }
+  TouchMpeMasterBend();
 }
 
 void Part::Set(uint8_t address, uint8_t value) {
@@ -687,6 +886,15 @@ void Part::Set(uint8_t address, uint8_t value) {
         TouchVoiceAllocation();
         break;
         
+      case PART_VOICING_MPE:
+        if (value && !voicing_.mpe_master_bend_range) {
+          voicing_.mpe_master_bend_range = 2;
+        }
+        TouchVoiceAllocation();
+        TouchVoices();
+        break;
+        
+      case PART_VOICING_MPE_MASTER_BEND_RANGE:
       case PART_VOICING_PITCH_BEND_RANGE:
       case PART_VOICING_MODULATION_RATE:
       case PART_VOICING_VIBRATO_RANGE:

@@ -100,6 +100,9 @@ void Multi::Init(bool reset_calibration) {
   voicing->tuning_system = 0;
   voicing->tuning_factor = 0;
   voicing->audio_mode = 0;
+  voicing->mpe = 0;
+  voicing->mpe_master_bend_range = 2;
+  voicing->mpe_hold = MPE_HOLD_SLIDE;
 
   SequencerSettings* seq = part_[0].mutable_sequencer_settings();
   seq->clock_division = 7;
@@ -129,6 +132,7 @@ void Multi::Init(bool reset_calibration) {
 
   num_active_parts_ = 1;
   part_[0].AllocateVoices(&voice_[0], 1, false);
+  part_[0].set_mpe_allowed(true);
   settings_.layout = LAYOUT_MONO;
 }
 
@@ -507,6 +511,7 @@ void Multi::UpdateLayout() {
   for (uint8_t i = 0; i < kNumVoices; ++i) {
     voice_[i].NoteOff();
   }
+  part_[0].set_mpe_allowed(settings_.layout == LAYOUT_MONO);
   
   switch (settings_.layout) {
     case LAYOUT_MONO:
@@ -570,6 +575,7 @@ void Multi::ChangeLayout(Layout old_layout, Layout new_layout) {
   for (uint8_t i = 0; i < kNumVoices; ++i) {
     voice_[i].NoteOff();
   }
+  part_[0].set_mpe_allowed(new_layout == LAYOUT_MONO);
   
   switch (new_layout) {
     case LAYOUT_MONO:
@@ -851,7 +857,9 @@ bool Multi::ControlChange(uint8_t channel, uint8_t controller, uint8_t value) {
     if (part_[i].accepts(channel) && \
         channel + 1 != settings_.remote_control_channel) {
       thru = part_[i].ControlChange(channel, controller, value) && thru;
-      yarns::settings.SetFromCC(i, controller, value);
+      if (part_[i].accepts_setting_cc(channel)) {
+        yarns::settings.SetFromCC(i, controller, value);
+      }
     }
   }
   return thru;

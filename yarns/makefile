@@ -57,3 +57,10 @@ $(BUILD_DIR)%.syx: $(BUILD_DIR)%.bin
 	$(HEX2SYSEX) $(SYSEX_FLAGS) --syx -o $@ $<
 
 syx: $(BUILD_DIR)$(TARGET).syx
+
+# Rules for building the MIDI file. A block takes 660ms to travel over MIDI, so
+# starting one every second leaves the bootloader time to write it to flash.
+$(BUILD_DIR)%.mid: $(BUILD_DIR)%.bin
+	$(HEX2SYSEX) $(SYSEX_FLAGS) --delay=1000 -o $@ $<
+
+mid: $(BUILD_DIR)$(TARGET).mid

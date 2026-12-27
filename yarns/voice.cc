@@ -46,10 +46,15 @@ using namespace stmlib_midi;
 const int32_t kOctave = 12 << 7;
 const int32_t kMaxNote = 120 << 7;
 
+// Time constant of 2^6 refreshes at 8kHz: 8ms.
+const int32_t kExpressionSmoothing = 6;
+
 void Voice::Init(bool reset_calibration) {
   note_ = -1;
   note_source_ = note_target_ = note_portamento_ = 60 << 7;
   gate_ = false;
+  updating_ = false;
+  smooth_expression_ = false;
   
   mod_velocity_ = 0;
   ResetAllControllers();
@@ -104,11 +109,24 @@ inline uint16_t Voice::NoteToDacCode(int32_t note) const {
 
 void Voice::ResetAllControllers() {
   mod_pitch_bend_ = 8192;
+  master_bend_ = 0;
   mod_wheel_ = 0;
   std::fill(&mod_aux_[0], &mod_aux_[7], 0);
+  mod_aux_[8] = 0;
+  pressure_ = slide_ = 0;
+  SnapExpression();
+}
+
+void Voice::SnapExpression() {
+  smoothed_pressure_ = static_cast<int32_t>(pressure_) << 8;
+  smoothed_slide_ = static_cast<int32_t>(slide_) << 8;
 }
 
 void Voice::Refresh() {
+  if (updating_) {
+    return;
+  }
+  
   // Compute base pitch with portamento.
   portamento_phase_ += portamento_phase_increment_;
   if (portamento_phase_ < portamento_phase_increment_) {
@@ -125,7 +143,7 @@ void Voice::Refresh() {
   note_portamento_ = note;
   
   // Add pitch-bend.
-  note += static_cast<int32_t>(mod_pitch_bend_ - 8192) * pitch_bend_range_ >> 6;
+  note += pitch_bend_offset() + master_bend_;
   
   // Add transposition/fine tuning.
   note += tuning_;
@@ -140,6 +158,14 @@ void Voice::Refresh() {
       ?  -32768 + (lfo_phase_ >> 15)
       : 0x17fff - (lfo_phase_ >> 15);
   note += lfo * mod_wheel_ * vibrato_range_ >> 15;
+  if (smooth_expression_) {
+    int32_t pressure = static_cast<int32_t>(pressure_) << 8;
+    int32_t slide = static_cast<int32_t>(slide_) << 8;
+    smoothed_pressure_ += (pressure - smoothed_pressure_) >> kExpressionSmoothing;
+    smoothed_slide_ += (slide - smoothed_slide_) >> kExpressionSmoothing;
+    mod_aux_[2] = smoothed_pressure_ >> 8;
+    mod_aux_[8] = smoothed_slide_ >> 8;
+  }
   mod_aux_[0] = mod_velocity_ << 9;
   mod_aux_[1] = mod_wheel_ << 9;
   mod_aux_[5] = static_cast<uint16_t>(mod_pitch_bend_) << 2;
@@ -203,6 +229,32 @@ void Voice::NoteOn(
   gate_ = true;
 }
 
+void Voice::NoteOnWithExpression(
+    int16_t note,
+    uint8_t velocity,
+    uint8_t portamento,
+    bool trigger,
+    uint16_t pitch_bend,
+    uint8_t pressure,
+    uint8_t slide) {
+  updating_ = true;
+  __asm__ __volatile__ ("" : : : "memory");
+  // Portamento must start from the pitch currently heard, which includes the
+  // bend of the previous note.
+  int32_t previous_offset = pitch_bend_offset();
+  mod_pitch_bend_ = pitch_bend;
+  note_portamento_ += previous_offset - pitch_bend_offset();
+  Aftertouch(pressure);
+  Slide(slide);
+  if (!gate_) {
+    // The attack of a new note should not be smeared.
+    SnapExpression();
+  }
+  NoteOn(note, velocity, portamento, trigger);
+  __asm__ __volatile__ ("" : : : "memory");
+  updating_ = false;
+}
+
 void Voice::NoteOff() {
   gate_ = false;
 }
@@ -219,6 +271,10 @@ void Voice::ControlChange(uint8_t controller, uint8_t value) {
       
     case kCCFootPedalMsb:
       mod_aux_[4] = value << 9;
+      break;
+      
+    case kCCSlide:
+      Slide(value);
       break;
   }
 }
